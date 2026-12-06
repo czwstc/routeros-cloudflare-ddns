@@ -1,192 +1,262 @@
-# RouterOS Cloudflare DDNS 更新器
+# RouterOS Cloudflare DDNS
 
-这是一个用于 Mikrotik RouterOS 的DDNS脚本，当路由器的公网 IP 地址发生变化时可以自动更新 Cloudflare DNS 记录。
+**English** | [简体中文](multi_lang/README.zh-CN.md) | [繁體中文](multi_lang/README.zh-TW.md) | [日本語](multi_lang/README.ja.md) | [हिन्दी](multi_lang/README.hi.md) | [Español](multi_lang/README.es.md) | [العربية](multi_lang/README.ar.md) | [Français](multi_lang/README.fr.md)
 
-## 功能特点
+A Cloudflare DDNS script for MikroTik RouterOS 7. **One script and one table keep many DNS records in sync with many interfaces**, such as two PPPoE lines and an IPv6 LAN.
 
-- 支持 Cloudflare API v4
-- 支持通过 Mikrotik Cloud 或直接指定接口获取公网 IP
-- （多接口支持）可以指定存IP的临时文件，指定不同文件来支持多个接口
+- No record IDs to look up: records are found by name, and created if they do not exist
+- A (IPv4) and AAAA (IPv6) records; one name can have both
+- Calls the Cloudflare API only when an IP changes, and re-checks every 6 hours by default
+- The API token sits in its own file on the router, never in the script, `/export` or Git
+- Every create, update, skip and failure is written to `CFDDNS/history.log`
+- Needs **RouterOS 7.13 or newer**
 
-## 使用前准备
+## Contents
 
-你需要准备以下信息：
+- [How it works](#how-it-works)
+- [Files](#files)
+- [Step 1: Set up Cloudflare](#step-1-set-up-cloudflare)
+- [Step 2: Put the token on the router](#step-2-put-the-token-on-the-router)
+- [Step 3: Edit the script settings](#step-3-edit-the-script-settings)
+- [Step 4: Install the script](#step-4-install-the-script)
+- [Step 5: Test with a dry run, then go live](#step-5-test-with-a-dry-run-then-go-live)
+- [Reading history.log](#reading-historylog)
+- [Troubleshooting](#troubleshooting)
+- [FAQ](#faq)
 
-1. Cloudflare API Token
-2. Zone ID (在 Cloudflare 域名概览页面可以找到)
-3. 需要更新的域名(支持通配符*， 例如\*.example.com 或者 a.example.com)
-4. DNS Record ID
+## How it works
 
-### 获取 Cloudflare API Token
+Your ISP gives your router a public IP that can change at any time. DDNS (dynamic DNS) keeps a domain name, such as `home.example.com`, pointing at the current IP. Every minute the script reads the address of each interface in its table. When an address changes, it asks Cloudflare to update the matching DNS record.
 
-1. 登录 Cloudflare 控制面板
-2. 点击右上角的个人资料图标，选择 "My Profile"
-3. 点击 "API Tokens"，然后点击 "Create Token"
-4. 选择 "Edit zone DNS" 模板
-5. 在 "Zone Resources" 中选择你的域名
-6. 创建并保存 Token
+## Files
 
-### 获取 DNS Record ID
+| File | What it is |
+|---|---|
+| [`cf-ddns.rsc`](cf-ddns.rsc) | The script, with English comments. Settings are at the top |
+| [`multi_lang/`](multi_lang/) | This guide and the script in other languages. The code is identical; only the comments are translated |
+| [`CHANGELOG.md`](CHANGELOG.md) | Change history |
 
-1.为你的DDNS 域名先创建一个DNS 解析，解析到任意IP地址。
+On the router, the script uses a folder named `CFDDNS/`:
 
-2.以下命令会取得你当前域名下 Record ID(ID)
+| File on the router | Contents | Created by |
+|---|---|---|
+| `CFDDNS/cf-ddns.rsc` | The uploaded script file (can be deleted after install) | You |
+| `CFDDNS/token.txt` | Your Cloudflare API token | You |
+| `CFDDNS/history.log` | Run history, last ~16 KB | The script |
 
-在执行下面的 curl 命令之前，请填写 4 个初始变量并将其粘贴到 shell 中（或直接在 curl 命令中设置值）。  
+## Step 1: Set up Cloudflare
 
-```
-CFDomain=""
-CFtkn=""
-CFzoneid=""
+Skip 1.1 and 1.2 if your domain is already on Cloudflare.
 
-curl -s -X GET "https://api.cloudflare.com/client/v4/zones/$CFzoneid/dns_records?type=A&name=$CFDomain" \
-	-H "Authorization: Bearer $CFtkn" \
-	-H "Content-Type: application/json" | jq
-```
+### 1.1 Create an account and add your domain
 
+1. Sign up at <https://dash.cloudflare.com/sign-up> and verify your email.
+2. On the dashboard, click **Add a domain** (also shown as **Add site**), type your domain (for example `example.com`) and continue.
+3. Choose the **Free** plan.
+4. Cloudflare scans your existing DNS records. Check the list and continue.
 
+### 1.2 Point your domain at Cloudflare's nameservers
 
-## 配置说明
+1. Cloudflare shows two nameservers, such as `ada.ns.cloudflare.com` and `bob.ns.cloudflare.com`.
+2. Log in where you bought the domain (your registrar, such as Namecheap, GoDaddy or Alibaba Cloud). Find the nameserver (DNS server) setting for the domain and replace the existing nameservers with the two from Cloudflare.
+3. Back in Cloudflare, click **Check nameservers**. It can take a few minutes to 24 hours. When it is done, the domain shows **Active** and Cloudflare sends you an email.
 
-在脚本中需要配置以下变量：
+### 1.3 Find your Zone ID
 
-```
-:local WANInterface "pppoe_out_1"    # WAN 接口名称
-:local tempFile "ddns_wan_ip"				 # 历史IP（记录IP是否变化）
-:local CFDomain ""                   # 需要更新的域名
-:local CFtkn ""                      # Cloudflare API Token
-:local CFzoneid ""                   # Zone ID
-:local CFid ""                     	 # DNS Record ID
-```
+1. In the dashboard, click your domain.
+2. On the **Overview** page, scroll down. The right-hand column has an **API** section with the **Zone ID**. Click to copy it.
 
+The Zone ID is not a secret. You do not need the Account ID shown next to it.
 
+### 1.4 Create an API token
 
+1. Click your profile icon (top right) → **My Profile** → **API Tokens**, or open <https://dash.cloudflare.com/profile/api-tokens>.
+2. Click **Create Token**.
+3. Next to **Edit zone DNS**, click **Use template**.
+4. Under **Zone Resources**, choose `Include` → `Specific zone` → your domain. Do not choose "All zones": if the token leaks, only this domain is affected.
+5. Click **Continue to summary** → **Create Token**.
+6. **Copy the token now.** Cloudflare shows it only once. If you lose it, create a new one.
 
+Treat the token like a password. Anyone who has it can change this domain's DNS.
 
-## 安装步骤
+### 1.5 Decide on your DNS names
 
-1. 登录到 RouterOS Web 界面或使用 WinBox
-2. 进入 System > Scripts
-3. 点击 Add New
-4. 设置脚本名称（例如：cf-ddns）
-5. 在 Policy 中选择：read, write, policy, test
-6. 将脚本内容复制到 Source 字段
-7. 点击 Apply 保存
+Pick a name for each interface, for example:
 
-## 设置定时任务
+| Name | Type | Interface |
+|---|---|---|
+| `wan1.home.example.com` | A | `pppoe-out1` |
+| `wan2.home.example.com` | A | `pppoe-out2` |
+| `v6.home.example.com` | AAAA | `bridge` |
 
-1. 进入 System > Scheduler
-2. 点击 Add New
-3. 设置任务名称
-4. 设置执行间隔（建议：00:05:00，即每5分钟）
-5. Policy 选择：read, write, policy, test
-6. On Event 填入脚本名称（例如：cf-ddns）
-7. 点击 Apply 保存
+You do not have to create these records in Cloudflare. The script creates them on its first real run.
 
-## 调试
+## Step 2: Put the token on the router
 
-如果需要调试，可以将脚本中的 `CFDebug` 变量设置为 "true"：
+### Format of token.txt
 
-```
-:local CFDebug "true"
-```
-
-调试信息将写入系统日志。
-
-## IP 获取方式
-
-脚本支持两种获取公网 IP 的方式：
-
-1. 通过 Mikrotik Cloud（设置 `CFCloud = "true"`）
-2. 通过指定接口（默认方式）
-
-## 注意事项
-
-- 确保路由器能够访问 Cloudflare API (api.cloudflare.com)
-- 建议将 TTL 设置为较小的值（如 120 秒）
-- 首次运行时会创建临时文件保存当前 IP
-- 确保 API Token 具有足够的权限
-
-## 许可证
-
-MIT License
-
-这个 README 提供了完整的项目说明、配置步骤和注意事项。您可以根据实际需求进行修改和补充。
+The file holds **only the token, on one line**: no quotes, no `token=`, nothing else.
 
 ```
-:local WANInterface "pppoe_out_1"
-:local tempFile "ddns_wan_ip"
+AbCdEf0123456789-example-token-not-real
+```
 
-:local CFDomain ""
-:local CFtkn ""
-:local CFzoneid ""
-:local CFid ""
+Spaces and line breaks are removed when the file is read, so a trailing newline is fine.
 
-:local CFrecordType "A"
-:local CFrecordTTL "120"
+### Method A: upload the file (recommended)
 
-:local previousIP ""
-:local WANip ""
+The token does not end up in the terminal history this way.
 
-:local CFDebug "false"
-:local CFCloud "false"
+1. On your computer, create a text file named `token.txt` and paste the token into it.
+2. Upload it to the router, using either:
+   - **WinBox or WebFig**: open **Files**, create a folder named `CFDDNS` (if it does not exist), open it and upload `token.txt` (drag and drop works in WinBox).
+   - **scp**: `scp token.txt admin@<router IP>:CFDDNS/token.txt`
+3. Delete `token.txt` from your computer.
 
-################# Build CF API Url (v4) #################
-:local CFurl "https://api.cloudflare.com/client/v4/zones/"
-:set CFurl ($CFurl . "$CFzoneid/dns_records/$CFid");
+### Method B: type it in the router terminal
 
-################# Get or set previous IP-variables #################
-:if ($CFCloud = "true") do={
-    :set WANip [/ip cloud get public-address]
-} else={
-    :local currentIP [/ip address get [/ip address find interface=$WANInterface ] address];
-    :set WANip [:pick $currentIP 0 [:find $currentIP "/"]];
+In WinBox, click **New Terminal**, then run:
+
+```
+/file add name=CFDDNS type=directory
+/file add name=CFDDNS/token.txt contents="YOUR_TOKEN"
+/console clear-history
+```
+
+The last line clears the terminal history so the token cannot be recalled with the up arrow.
+
+> Never commit `token.txt` to Git. This repository's `.gitignore` already ignores it.
+
+## Step 3: Edit the script settings
+
+Download [`cf-ddns.rsc`](cf-ddns.rsc) (on GitHub, open the file and click **Download raw file**). Open it in a text editor and change only the block between `===== Settings =====` and `===== End of settings =====`:
+
+```
+:local zone "YOUR_ZONE_ID"
+:local dir "CFDDNS"
+:local ttl 120
+:local dry true
+:local recheckRuns 360
+
+:local records {
+  {name="wan1.home.example.com"; type="A"; iface="pppoe-out1"};
+  {name="wan2.home.example.com"; type="A"; iface="pppoe-out2"};
+  {name="v6.home.example.com"; type="AAAA"; iface="bridge"}
 }
+```
 
-:if ([/file find name=$tempFile] = "") do={
-    :log error "No previous ip address file found, creating..."
-    :set previousIP $WANip;
-    :execute script=":put $WANip" file=$tempFile;
-    :log info ("CF: Updating CF, setting $CFDomain = $WANip")
-    /tool fetch http-method=put mode=https output=none url="$CFurl" http-header-field="Authorization:Bearer $CFtkn,content-type:application/json" http-data="{\"type\":\"$CFrecordType\",\"name\":\"$CFDomain\",\"ttl\":$CFrecordTTL,\"content\":\"$WANip\"}"
-    :error message="No previous ip address file found."
-} else={
-    :if ( [/file get [/file find name=$tempFile] size] > 0 ) do={ 
-        :local content [/file get [/file find name=$tempFile] contents];
-        :local contentLen [:len $content];  
-        :local lineEnd 0;
-        :local line "";
-        :local lastEnd 0;   
-        :set lineEnd [:find $content "\n" $lastEnd];
-        :set line [:pick $content $lastEnd $lineEnd];
-        :set lastEnd ($lineEnd + 1);   
-        :if ([:pick $line 0 1] != "#") do={   
-            :set previousIP [:pick $line 0 $lineEnd];
-            :set previousIP [:pick $previousIP 0 [:find $previousIP "\r"]];
-        }
-    }
-}
+| Setting | Meaning |
+|---|---|
+| `zone` | Your Zone ID from step 1.3 |
+| `dir` | The folder on the router. Usually leave it as is |
+| `ttl` | TTL in seconds for created or updated records |
+| `dry` | `true`: only write what would happen to history.log, never change Cloudflare. Keep `true` for the first run |
+| `recheckRuns` | Re-check against Cloudflare every this many runs. With a 1-minute scheduler, 360 = 6 hours |
 
-######## Write debug info to log #################
-:if ($CFDebug = "true") do={
-    :log info "Updating IP $CFDomain ..."
-    :log info ("CF: hostname = $CFDomain")
-    :log info ("CF: previousIP = $previousIP")
-    :log info ("CF: currentIP = $currentIP")
-    :log info ("CF: WANip = $WANip")
-    :log info ("CF: CFurl = $CFurl&content=$WANip")
-    :log info ("CF: Command = \"/tool fetch http-method=put mode=https url=\"$CFurl\" http-header-field=\"Authorization:Bearer $CFtkn,content-type:application/json\" output=none http-data=\"{\"type\":\"$CFrecordType\",\"name\":\"$CFDomain\",\"ttl\":$CFrecordTTL,\"content\":\"$WANip\"}\"")
-};
+Each line in `records` is one DNS record. To add an interface, add a line. Every line ends with `;` except the last one.
 
-######## Compare and update CF if necessary #####
-:if ($previousIP != $WANip) do={
-    :log info ("CF: Updating CF, setting $CFDomain = $WANip")
-    /tool fetch http-method=put mode=https url="$CFurl" http-header-field="Authorization:Bearer $CFtkn,content-type:application/json" output=none http-data="{\"type\":\"$CFrecordType\",\"name\":\"$CFDomain\",\"ttl\":$CFrecordTTL,\"content\":\"$WANip\"}"
-    /ip dns cache flush
-    :if ( [/file get [/file find name=$tempFile] size] > 0 ) do={
-        /file remove $tempFile
-        :execute script=":put $WANip" file=$tempFile
-    }
-} 
+| Field | Required | Meaning |
+|---|---|---|
+| `name` | Yes | Full domain name. Wildcards work, for example `*.home.example.com` |
+| `type` | Yes | `A` (IPv4) or `AAAA` (IPv6) |
+| `iface` | Yes | The interface to read the address from, for example `pppoe-out1` or `bridge` |
+| `private` | No | `true` allows private/CGNAT addresses (10/8, 172.16/12, 192.168/16, 100.64/10). They are skipped by default |
+
+**Finding interface names:** in WinBox, open **IP → Addresses** (IPv4) or **IPv6 → Addresses** (IPv6). The **Interface** column shows the name to use. In the terminal: `/ip address print` or `/ipv6 address print`.
+
+Notes:
+
+- A records use the first valid IPv4 on the interface. AAAA records use the first global, non-deprecated IPv6 (`fe80::` and `fc00::/7` are skipped).
+- Existing records only get a new IP and TTL; their Cloudflare proxy (orange cloud) setting is left alone. New records are created as DNS only.
+- One record per name and type.
+- Many names on one IP: let the script update one record, and in Cloudflare add the other names as **CNAME** records pointing to it. When the IP changes, the script makes one API call.
+
+## Step 4: Install the script
+
+1. Check your RouterOS version: WinBox **System → Resources**, or `/system resource print`. It must be 7.13 or newer.
+2. Upload your edited `cf-ddns.rsc` to the router's `CFDDNS/` folder (same way as the token in step 2).
+3. In the terminal, run:
 
 ```
+/system script add name=cf-ddns policy=read,write,test,ftp source=[/file get CFDDNS/cf-ddns.rsc contents]
+```
+
+To update the script later, upload the new file and run:
+
+```
+/system script set cf-ddns source=[/file get CFDDNS/cf-ddns.rsc contents]
+```
+
+Without uploading: in WinBox open **System → Scripts**, click **+**, name it `cf-ddns`, tick **read**, **write**, **test** and **ftp**, paste the whole file into **Source** and click **OK**.
+
+## Step 5: Test with a dry run, then go live
+
+Run it once with `dry=true`:
+
+```
+/system script run cf-ddns
+/file print detail where name="CFDDNS/history.log"
+```
+
+If the run command prints `syntax error` or another error, the script did not run. See [Troubleshooting](#troubleshooting).
+
+history.log should contain lines like:
+
+```
+2026-12-06 18:40:01 DRY A wan1.home.example.com: would create, (none) -> 203.0.113.10 (pppoe-out1)
+2026-12-06 18:40:02 DRY AAAA v6.home.example.com: would update 0123abcd..., 2001:db8::1 -> 2001:db8::2 (bridge)
+2026-12-06 18:40:02 SKIP A wan2.home.example.com: no usable address on pppoe-out2
+```
+
+When the IPs and names look right:
+
+1. Change `:local dry true` to `:local dry false` and update the script (step 4).
+2. Run `/system script run cf-ddns` once. history.log should show `CREATE` or `UPDATE`, and the records appear under **DNS → Records** in Cloudflare.
+3. Add a scheduler so it runs every minute:
+
+```
+/system scheduler add name=cf-ddns interval=1m on-event="/system script run cf-ddns" policy=read,write,test,ftp
+```
+
+## Reading history.log
+
+Each line is: `date time ACTION TYPE name: details`
+
+| Action | Meaning |
+|---|---|
+| `CREATE` | The record did not exist and was created |
+| `UPDATE` | The IP changed and the record was updated |
+| `SKIP` | No usable address on the interface (logged once each time this starts happening) |
+| `FAIL` | API call or other error; retried on the next run |
+| `DRY` | What would happen, in dry-run mode |
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| Nothing in history.log after a run | Run `/system script run cf-ddns` in the terminal and read the error it prints. Check the RouterOS version (7.13+) |
+| `token file CFDDNS/token.txt not found` | File and folder names are case sensitive. Check with `/file print` |
+| `lookup failed` or `status 400/403` | The token is wrong, expired, or not allowed to edit this zone. Check the Zone ID too |
+| `SKIP ... no usable address` | Wrong interface name, the interface is down, or (for A records) its address is private/CGNAT |
+| `previous run still active` | An earlier run was interrupted. The lock is cleared automatically after 5 skipped runs |
+| Comments look garbled after pasting | Use the English `cf-ddns.rsc`; the code is the same in every language |
+
+More details:
+
+- Failures also go to the system log: `/log print where message~"cf-ddns"`
+- Last IP pushed for each record: `:global CfDdnsCache; :put $CfDdnsCache`
+- Force a full re-check on the next run: `:global CfDdnsCache; :set CfDdnsCache`
+
+## FAQ
+
+**Is the free Cloudflare plan enough?** Yes.
+
+**Can I use one name for a wildcard certificate?** Wildcards in DNS must be a whole label (`*.home.example.com`). `*-wan.home.example.com` is not valid. For names like `a-wan.home.example.com`, create CNAMEs pointing to a record the script updates; a `*.home.example.com` certificate covers them.
+
+**Does it work with a dynamic IPv6 prefix?** Yes. Point an AAAA record at the interface that holds the address from your prefix (often `bridge`).
+
+**Does the token appear in exports or backups?** No, it is not in `/export` output. It is a normal file on the router, so anyone who can copy the router's files (WinBox **Files**, scp) can read it. Keep router access locked down.
+
+## License
+
+MIT
